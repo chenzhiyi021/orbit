@@ -3,7 +3,7 @@
 Base = R01 step 0 (native LoRA with B=0, so step 0 is exactly the base model).
 Each problem has k base samples (aime24: 16, math500: 10), indexed by `repetition`.
 To avoid regression to the mean, even repetitions define the bucket and odd repetitions
-give the base reference score:
+give the base reference score (--all-samples: use every base sample for both):
 
   all  : every even-index base sample correct
   some : some but not all correct
@@ -134,6 +134,9 @@ def main():
     ap.add_argument("--jobs", type=int, default=8)
     ap.add_argument("--runs", default="", help="comma list; R01 is always read for the base")
     ap.add_argument("--math-equal", action="store_true")
+    ap.add_argument("--all-samples", action="store_true",
+                    help="bucket by all base samples and use the same samples as the base row (no split)")
+    ap.add_argument("--cache", default="", help="pickle of parsed responses; reused if it exists")
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
 
@@ -155,27 +158,37 @@ def main():
     if not gold:
         print("[warn] EVAL_QUESTIONS.jsonl not found: correct responses are matched against their own "
               "prediction only and flip is not computed", file=sys.stderr)
-    recs = []
-    with cf.ProcessPoolExecutor(args.jobs) as ex:
-        for res in ex.map(work, zips, [args.math_equal] * len(zips), [gold] * len(zips)):
-            recs += res
+    import pickle
+    if args.cache and os.path.exists(args.cache):
+        recs = pickle.load(open(args.cache, "rb"))
+        print(f"loaded {len(recs)} responses from {args.cache}", file=sys.stderr)
+    else:
+        recs = []
+        with cf.ProcessPoolExecutor(args.jobs) as ex:
+            for res in ex.map(work, zips, [args.math_equal] * len(zips), [gold] * len(zips)):
+                recs += res
+        if args.cache:
+            pickle.dump(recs, open(args.cache, "wb"))
+    in_def = (lambda rep: True) if args.all_samples else (lambda rep: rep % 2 == 0)
+    tag = "all" if args.all_samples else "even-index"
+    ref = "same base samples as the bucket definition" if args.all_samples else "odd-index base samples"
 
     # buckets from even-index base samples
     base = collections.defaultdict(list)
     for t, run, step, ex_id, rep, ok, *_ in recs:
-        if run == "base" and rep % 2 == 0:
+        if run == "base" and in_def(rep):
             base[(t, ex_id)].append(ok)
     bucket = {k: ("all" if all(v) else "none" if not any(v) else "some") for k, v in base.items()}
     for t in ("aime24", "math500"):
         c = collections.Counter(b for (tt, _), b in bucket.items() if tt == t)
         print(f"{t}: " + ", ".join(f"{b}={c[b]}" for b in BUCKETS) +
-              f"  (from {len(next(v for (tt, _), v in base.items() if tt == t))} even-index base samples per problem)")
+              f"  (from {len(next(v for (tt, _), v in base.items() if tt == t))} {tag} base samples per problem)")
 
     kref = {t: min(len(v) for (tt, _), v in base.items() if tt == t) for t in ("aime24", "math500")}
     groups = collections.defaultdict(list)
     for r in recs:
         t, run, step, ex_id, rep = r[:5]
-        if run == "base" and rep % 2 == 0:
+        if run == "base" and not args.all_samples and rep % 2 == 0:
             continue
         b = bucket.get((t, ex_id))
         if b:
@@ -187,7 +200,7 @@ def main():
         runs = [x for x in ORDER if any((t, x, b) in groups for b in BUCKETS)]
         runs += sorted({k[1] for k in groups if k[0] == t} - set(runs))
         for b in BUCKETS:
-            print(f"\n== {t} | base {b}  (late window; base row = odd-index base samples; pass_k with k={kref[t]})")
+            print(f"\n== {t} | base {b}  (late window; base row = {ref}; pass_k with k={kref[t]})")
             print(f"{'run':9s} " + " ".join(f"{c:>11s}" for c in cols))
             for run in runs:
                 g = groups.get((t, run, b))
