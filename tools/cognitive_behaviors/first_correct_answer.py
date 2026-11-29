@@ -21,7 +21,7 @@ Per (run, task, step) it writes:
 
 Usage (server):
   python tools/cognitive_behaviors/first_correct_answer.py \
-      --rollouts /mnt/L202500431/hyy_rollouts/PEFT-Rollouts-20261123 --out OUT_DIR [--jobs 8] \
+      --rollouts /mnt/L202500431/hyy_rollouts/PEFT-Rollouts-20261123 --out OUT_DIR [--jobs 8]  (one process per zip x eval step x task) \
       [--runs R11,E02,...] [--tokenizer /mnt/L202500431/models/qwen3-1.7b]
 """
 import argparse
@@ -96,7 +96,7 @@ def mean(xs):
     return st.mean(xs) if xs else float("nan")
 
 
-def one_zip(zp, gold, tok_path):
+def one_zip(zp, gold, tok_path, only=None):
     run = os.path.basename(zp).split("_")[0]
     grade = Grader()
     tok = None
@@ -111,6 +111,8 @@ def one_zip(zp, gold, tok_path):
             groups.setdefault((int(m.group(1)), m.group(2)), []).append(n)
     rows = []
     for (step, task), names in sorted(groups.items()):
+        if only is not None and (step, task) != only:
+            continue
         acc = []
         for n in names:
             for line in z.open(n):
@@ -169,6 +171,7 @@ def main():
     ap.add_argument("--jobs", type=int, default=8)
     ap.add_argument("--tokenizer", default="")
     ap.add_argument("--_single", default="", help=argparse.SUPPRESS)
+    ap.add_argument("--_group", default="", help=argparse.SUPPRESS)  # "step:task" 
     args = ap.parse_args()
     os.makedirs(args.out, exist_ok=True)
     gold = {}
@@ -177,12 +180,17 @@ def main():
         gold[(q["task"], str(q["example_id"]))] = str(q["answer"])
 
     if args._single:  # worker: one zip -> part csv
-        rows = one_zip(args._single, gold, args.tokenizer)
-        part = os.path.join(args.out, "parts", os.path.basename(args._single) + ".csv")
-        with open(part, "w", newline="", encoding="utf-8") as f:
+        only, suffix = None, ""
+        if args._group:
+            st_, tk = args._group.split(":")
+            only, suffix = (int(st_), tk), f"__{int(st_):04d}_{tk}"
+        rows = one_zip(args._single, gold, args.tokenizer, only)
+        part = os.path.join(args.out, "parts", os.path.basename(args._single) + suffix + ".csv")
+        with open(part + ".tmp", "w", newline="", encoding="utf-8") as f:
             w = csv.DictWriter(f, fieldnames=list(rows[0]))
             w.writeheader()
             w.writerows(rows)
+        os.replace(part + ".tmp", part)
         return
 
     zips = sorted(glob.glob(os.path.join(args.rollouts, "*.zip")))
@@ -190,18 +198,32 @@ def main():
         keep = set(args.runs.split(","))
         zips = [z for z in zips if os.path.basename(z).split("_")[0] in keep]
     os.makedirs(os.path.join(args.out, "parts"), exist_ok=True)
-    todo = [z for z in zips if not os.path.exists(os.path.join(args.out, "parts", os.path.basename(z) + ".csv"))]
-    print(f"{len(zips)} zips, {len(todo)} to process", flush=True)
+    # one job per (zip, eval step, task); a whole-zip part from an older run counts as done
+    todo = []
+    for z in zips:
+        base = os.path.join(args.out, "parts", os.path.basename(z))
+        if os.path.exists(base + ".csv"):
+            continue
+        keys = set()
+        for n in zipfile.ZipFile(z).namelist():
+            m = re.match(r"evaluation/step-(\d+)/(\w+)/shard-\d+\.jsonl$", n)
+            if m:
+                keys.add((int(m.group(1)), m.group(2)))
+        for step, task in sorted(keys):
+            if not os.path.exists(f"{base}__{step:04d}_{task}.csv"):
+                todo.append((z, f"{step}:{task}"))
+    print(f"{len(zips)} zips, {len(todo)} (zip, step, task) jobs to process", flush=True)
     # separate processes (not a Pool) because math_equal spawns its own child processes
     procs = []
-    for z in todo:
+    for z, grp in todo:
         while len([p for p in procs if p.poll() is None]) >= args.jobs:
             procs[[p.poll() is None for p in procs].index(True)].wait()
-        cmd = [sys.executable, os.path.abspath(__file__), "--rollouts", args.rollouts, "--out", args.out, "--_single", z]
+        cmd = [sys.executable, os.path.abspath(__file__), "--rollouts", args.rollouts, "--out", args.out,
+               "--_single", z, "--_group", grp]
         if args.tokenizer:
             cmd += ["--tokenizer", args.tokenizer]
         procs.append(subprocess.Popen(cmd))
-    bad = [p.args[-1] for p in procs if p.wait() != 0]
+    bad = [p.args[-3:] for p in procs if p.wait() != 0]
     if bad:
         print("failed:", bad, file=sys.stderr)
 
