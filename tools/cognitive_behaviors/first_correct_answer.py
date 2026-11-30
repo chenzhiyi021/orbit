@@ -55,18 +55,25 @@ def _inprocess_symbolic(ma):
     class _Timeout(Exception):
         pass
 
+    armed = [False]
+
     def _raise(signum, frame):
-        raise _Timeout()
+        # a timer that expires right as the comparison finishes can be delivered a few bytecodes
+        # later (e.g. inside an unrelated __del__); only raise while a comparison is running
+        if armed[0]:
+            raise _Timeout()
 
     signal.signal(signal.SIGALRM, _raise)
 
     def fast(a, b):
+        armed[0] = True
         signal.setitimer(signal.ITIMER_REAL, SYM_TIMEOUT)
         try:
             return bool(ma._symbolic_equal_impl(a, b))
         except Exception:  # includes _Timeout
             return False
         finally:
+            armed[0] = False
             signal.setitimer(signal.ITIMER_REAL, 0)
 
     ma._symbolic_equal = fast
