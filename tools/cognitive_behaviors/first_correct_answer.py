@@ -40,11 +40,44 @@ REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 DECL = re.compile(r"(?:\\boxed|\\fbox)\s*\{|(?:final answer|the answer is|answer is)\s*[:：]?\s*", re.I)
 
 
+SYM_TIMEOUT = 1.0  # seconds per symbolic comparison
+
+
+def _inprocess_symbolic(ma):
+    """orbit's math_equal forks a fresh process (5 s timeout) for every symbolic comparison, so that a
+    hang cannot block the RL event loop. Offline, with ~10^5 candidate answers per eval step and many
+    workers, those forks dominate the runtime. Run the same _symbolic_equal_impl in-process under
+    SIGALRM instead (same comparison logic, 1 s timeout)."""
+    import signal
+    if not hasattr(signal, "SIGALRM") or not hasattr(ma, "_symbolic_equal_impl"):
+        return
+
+    class _Timeout(Exception):
+        pass
+
+    def _raise(signum, frame):
+        raise _Timeout()
+
+    signal.signal(signal.SIGALRM, _raise)
+
+    def fast(a, b):
+        signal.setitimer(signal.ITIMER_REAL, SYM_TIMEOUT)
+        try:
+            return bool(ma._symbolic_equal_impl(a, b))
+        except Exception:  # includes _Timeout
+            return False
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+
+    ma._symbolic_equal = fast
+
+
 def get_equal():
     sys.path.insert(0, REPO)
     try:
-        from orbit.rollout.rm_hub.math_alignment import math_equal, strip_string
-        return math_equal, strip_string
+        import orbit.rollout.rm_hub.math_alignment as ma
+        _inprocess_symbolic(ma)
+        return ma.math_equal, ma.strip_string
     except Exception as e:  # fallback: exact match after light normalization
         print(f"[warn] orbit math_equal unavailable ({e}); using string fallback", file=sys.stderr)
         norm = lambda s: re.sub(r"\s|\\[,!;]|\\left|\\right|\$", "", str(s)).replace("dfrac", "frac").rstrip(".")
@@ -71,6 +104,9 @@ def declared(text):
             if b:  # "the answer is \boxed{..}" is picked up by the boxed match itself
                 continue
             v = re.split(r"\$\s*(?:\.|$)|\n|\.\s|\.$", tail.lstrip("$ "))[0].strip(" $.*")
+            # prose after "the answer is" (e.g. "the answer is not obvious here") is not an answer
+            if len(v) > 40 or len(re.findall(r"(?<![\\a-zA-Z])[a-zA-Z]{3,}", v)) >= 2:
+                continue
         if v:
             out.append((m.start(), v))
     return out
@@ -185,6 +221,7 @@ def main():
             st_, tk = args._group.split(":")
             only, suffix = (int(st_), tk), f"__{int(st_):04d}_{tk}"
         rows = one_zip(args._single, gold, args.tokenizer, only)
+        os.makedirs(os.path.join(args.out, "parts"), exist_ok=True)
         part = os.path.join(args.out, "parts", os.path.basename(args._single) + suffix + ".csv")
         with open(part + ".tmp", "w", newline="", encoding="utf-8") as f:
             w = csv.DictWriter(f, fieldnames=list(rows[0]))
